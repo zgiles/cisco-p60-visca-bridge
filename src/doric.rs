@@ -40,9 +40,21 @@ pub const SOFTWARE_UPDATE_OBSERVER_HASH: [u8; 32] = [
 /// `HalleyController` method IDs (client -> camera).
 pub mod method {
     pub const SUBSCRIBE: u64 = 0x01;
+    pub const PAN_TILT_OPTICAL_DIGITAL: u64 = 0x02;
+    pub const SET_FOCUS_DISTANCE: u64 = 0x04;
+    pub const HUNTER_CROP: u64 = 0x05;
+    pub const ENABLE_HUNTER_MODE: u64 = 0x06;
+    pub const DISABLE_HUNTER_MODE: u64 = 0x07;
+    pub const OSD_SHOW_TEXT: u64 = 0x08;
+    pub const OSD_DRAW_SQUARE: u64 = 0x09;
     pub const OSD_CLEAR: u64 = 0x0a;
+    pub const SET_SYSTEM_LED: u64 = 0x0b;
     pub const SET_CALL_LED: u64 = 0x0c;
+    pub const ENABLE_SPEAKERTRACK: u64 = 0x0e;
+    pub const DISABLE_SPEAKERTRACK: u64 = 0x0f;
+    pub const START_FACE_DETECTION: u64 = 0x10;
     pub const REBOOT: u64 = 0x11;
+    pub const CONFIGURE: u64 = 0x12;
     pub const SET_PTZF: u64 = 0x13;
     pub const GET_STATUS: u64 = 0x14;
     pub const GET_POSITION: u64 = 0x15;
@@ -69,6 +81,9 @@ pub mod method {
 
 /// `HalleyObserver` callback method IDs (camera -> client).
 pub mod obs {
+    pub const ON_FACES: u64 = 0x04;
+    pub const ON_MOTION_REPORT: u64 = 0x06;
+    pub const ON_CONFIG_COMPLETE: u64 = 0x08;
     pub const ON_STATUS: u64 = 0x09;
     pub const ON_POSITION: u64 = 0x0a;
     pub const ON_CAPABILITIES: u64 = 0x0b;
@@ -78,6 +93,8 @@ pub mod obs {
 const OBJECT_ID: u64 = 1;
 const OBSERVER_OBJECT_ID: u64 = 1;
 const MAX_FRAME_LEN: usize = 1024 * 1024;
+pub const MOTION_GRID_COLS: usize = 28;
+pub const MOTION_GRID_ROWS: usize = 15;
 
 // ------------------------------------------------------------------ wire codec
 
@@ -303,6 +320,124 @@ impl Default for CameraStatus {
     }
 }
 
+/// Full 15-field `CameraConfig` sent to `HalleyController.configure` (`0x12`).
+///
+/// Enum conventions recovered from Precision 60 firmware:
+/// * `mirror_mode` / `flip_mode`: `0 = on`, `1 = off`, `2 = auto`
+/// * `power_line_frequency`: `0 = 50 Hz`, `1 = 60 Hz`, `2 = auto`
+/// * `focus_mode`: `0 = manual`, `1 = auto`, `3 = continuous`
+/// * `video_format`: `1 = 1080p30`, `3 = 1080p60`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CameraConfig {
+    pub brightness_auto: bool,
+    pub brightness_level: i64,
+    pub whitebalance_auto: bool,
+    pub whitebalance_level: i64,
+    pub focus_mode: u64,
+    pub backlight_on: bool,
+    pub exposure_compensation_level: i64,
+    pub mirror_mode: i64,
+    pub flip_mode: i64,
+    pub gamma_auto: bool,
+    pub gamma_level: i64,
+    pub ir_mode_on: bool,
+    pub power_line_frequency: i64,
+    pub video_format: i64,
+    pub reserved: bool,
+}
+
+impl Default for CameraConfig {
+    fn default() -> Self {
+        Self {
+            brightness_auto: true,
+            brightness_level: 0,
+            whitebalance_auto: true,
+            whitebalance_level: 0,
+            focus_mode: 1,
+            backlight_on: false,
+            exposure_compensation_level: 0,
+            mirror_mode: 2,
+            flip_mode: 2,
+            gamma_auto: true,
+            gamma_level: 0,
+            ir_mode_on: true,
+            power_line_frequency: 2,
+            video_format: 3,
+            reserved: false,
+        }
+    }
+}
+
+impl CameraConfig {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24);
+        out.push(u8::from(self.brightness_auto));
+        enc_svar(self.brightness_level, &mut out);
+        out.push(u8::from(self.whitebalance_auto));
+        enc_svar(self.whitebalance_level, &mut out);
+        enc_uvar(self.focus_mode, &mut out);
+        out.push(u8::from(self.backlight_on));
+        enc_svar(self.exposure_compensation_level, &mut out);
+        enc_svar(self.mirror_mode, &mut out);
+        enc_svar(self.flip_mode, &mut out);
+        out.push(u8::from(self.gamma_auto));
+        enc_svar(self.gamma_level, &mut out);
+        out.push(u8::from(self.ir_mode_on));
+        enc_svar(self.power_line_frequency, &mut out);
+        enc_svar(self.video_format, &mut out);
+        out.push(u8::from(self.reserved));
+        out
+    }
+}
+
+/// One detected face from `HalleyObserver.on_faces` (`0x04`) in 1920x1080 canvas units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaceDetection {
+    pub x: i64,
+    pub y: i64,
+    pub size: i64,
+    pub confidence: i64,
+    pub seq: i64,
+}
+
+/// Live 28x15 motion grid from `HalleyObserver.on_motion_report` (`0x06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MotionGrid {
+    pub cols: usize,
+    pub rows: usize,
+    pub active_cells: usize,
+    pub cells: Vec<bool>,
+}
+
+impl MotionGrid {
+    pub fn from_cells(cells: Vec<bool>) -> Self {
+        let active_cells = cells.iter().filter(|&&b| b).count();
+        let (cols, rows) = if cells.len() == MOTION_GRID_COLS * MOTION_GRID_ROWS {
+            (MOTION_GRID_COLS, MOTION_GRID_ROWS)
+        } else {
+            (cells.len(), 1)
+        };
+        Self { cols, rows, active_cells, cells }
+    }
+
+    /// Normalised centroid `(x, y)` in `0.0..=1.0` of active motion cells, if any.
+    pub fn centroid(&self) -> Option<(f64, f64)> {
+        if self.active_cells == 0 || self.cols == 0 || self.rows == 0 {
+            return None;
+        }
+        let mut sx = 0.0;
+        let mut sy = 0.0;
+        for (i, &on) in self.cells.iter().enumerate() {
+            if on {
+                sx += (i % self.cols) as f64 + 0.5;
+                sy += (i / self.cols) as f64 + 0.5;
+            }
+        }
+        let n = self.active_cells as f64;
+        Some((sx / n / self.cols as f64, sy / n / self.rows as f64))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallLed {
     On = 0,
@@ -319,6 +454,10 @@ pub struct CameraState {
     pub caps: CameraCaps,
     pub position: Option<NativePosition>,
     pub status: Option<CameraStatus>,
+    pub config: CameraConfig,
+    pub faces: Vec<FaceDetection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion: Option<MotionGrid>,
 }
 
 impl CameraState {
@@ -411,6 +550,34 @@ pub fn parse_status(params: &[u8]) -> Result<CameraStatus> {
     Ok(CameraStatus { flipped, mirrored, focus_mode, powered: rest[0] != 0, upside_down: rest[1] != 0 })
 }
 
+pub fn parse_faces(params: &[u8]) -> Result<Vec<FaceDetection>> {
+    let (count, mut off) = dec_uvar(params)?.context("faces: count")?;
+    if count > 128 {
+        bail!("faces count too large: {count}");
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let mut f = [0i64; 5];
+        for slot in &mut f {
+            let (v, used) = dec_svar(&params[off..])?.context("faces: field")?;
+            *slot = v;
+            off += used;
+        }
+        out.push(FaceDetection { x: f[0], y: f[1], size: f[2], confidence: f[3], seq: f[4] });
+    }
+    Ok(out)
+}
+
+pub fn parse_motion_report(params: &[u8]) -> Result<MotionGrid> {
+    let (count, off) = dec_uvar(params)?.context("motion: count")?;
+    let count = count as usize;
+    if count > 4096 || off + count > params.len() {
+        bail!("invalid motion grid length {count}");
+    }
+    let cells: Vec<bool> = params[off..off + count].iter().map(|&b| b != 0).collect();
+    Ok(MotionGrid::from_cells(cells))
+}
+
 // ------------------------------------------------------------------ TLS config
 
 #[derive(Debug)]
@@ -462,6 +629,17 @@ fn tls_client_config() -> Result<Arc<ClientConfig>> {
     Ok(Arc::new(cfg))
 }
 
+/// Parse `name=host[:port]` or `host[:port]` into `(optional_name, target)`.
+pub fn parse_named_camera(spec: &str) -> (Option<String>, String) {
+    if let Some((name, rest)) = spec.split_once('=')
+        && !name.is_empty()
+        && !rest.is_empty()
+    {
+        return (Some(name.trim().to_string()), rest.trim().to_string());
+    }
+    (None, spec.trim().to_string())
+}
+
 pub fn parse_camera_target(s: &str) -> Result<(String, u16)> {
     let s = s.strip_prefix("doric:").unwrap_or(s).trim();
     if s.is_empty() {
@@ -499,6 +677,7 @@ pub struct DoricClient {
     state: Arc<RwLock<CameraState>>,
     pos_notify: Arc<Notify>,
     status_notify: Arc<Notify>,
+    config_notify: Arc<Notify>,
     reader_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -530,7 +709,6 @@ impl DoricClient {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        // 1. Read the camera's 143-byte DORIC introduction first.
         let mut sal = [0u8; 7];
         tokio::time::timeout(Duration::from_secs(3), io.read_exact(&mut sal))
             .await
@@ -560,7 +738,6 @@ impl DoricClient {
             .position(|h| h.as_slice() != SOFTWARE_UPDATE_OBSERVER_HASH)
             .context("camera did not advertise HalleyObserver")? as u64;
 
-        // 2. Mirror camera's swapped sets back so hashes always match.
         let mut reply_body = Vec::with_capacity(intro_len);
         enc_hash_set(&cam_rx, &mut reply_body);
         enc_hash_set(&cam_tx, &mut reply_body);
@@ -580,16 +757,20 @@ impl DoricClient {
             caps: CameraCaps::default(),
             position: None,
             status: None,
+            config: CameraConfig::default(),
+            faces: Vec::new(),
+            motion: None,
         }));
         let pos_notify = Arc::new(Notify::new());
         let status_notify = Arc::new(Notify::new());
         let caps_notify = Arc::new(Notify::new());
+        let config_notify = Arc::new(Notify::new());
 
-        // Spawn background reader task to continuously drain callbacks.
         let r_state = state.clone();
         let r_pos = pos_notify.clone();
         let r_status = status_notify.clone();
         let r_caps = caps_notify.clone();
+        let r_cfg = config_notify.clone();
         let handle = tokio::spawn(async move {
             let mut rx = Vec::with_capacity(8192);
             let mut tmp = [0u8; 4096];
@@ -619,7 +800,7 @@ impl DoricClient {
                     }
                     let body = &rx[off + hdr..off + hdr + flen];
                     off += hdr + flen;
-                    if let Err(e) = handle_callback(body, obs_svc, sw_obs_svc, &r_state, &r_pos, &r_status, &r_caps).await {
+                    if let Err(e) = handle_callback(body, obs_svc, sw_obs_svc, &r_state, &r_pos, &r_status, &r_caps, &r_cfg).await {
                         debug!("callback parse error: {e}");
                     }
                 }
@@ -631,6 +812,7 @@ impl DoricClient {
             r_pos.notify_waiters();
             r_status.notify_waiters();
             r_caps.notify_waiters();
+            r_cfg.notify_waiters();
         });
 
         let client = Self {
@@ -639,10 +821,10 @@ impl DoricClient {
             state,
             pos_notify,
             status_notify,
+            config_notify,
             reader_task: Arc::new(Mutex::new(Some(handle))),
         };
 
-        // 3. Subscribe observers and fetch initial capabilities/status/position.
         let mut sub_param = Vec::with_capacity(2);
         enc_uvar(OBSERVER_OBJECT_ID, &mut sub_param);
         if let Some(sw) = sw_upd_svc {
@@ -653,7 +835,6 @@ impl DoricClient {
         client.send_ctrl(method::GET_STATUS, &[]).await?;
         client.send_ctrl(method::GET_POSITION, &[]).await?;
 
-        // Wait briefly for initial capabilities + position.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let mut got_caps = false;
         loop {
@@ -711,6 +892,23 @@ impl DoricClient {
         self.state.read().await.status.context("no status reported yet")
     }
 
+    /// Apply a full `CameraConfig` via `HalleyController.configure` (`0x12`).
+    pub async fn configure(&self, cfg: CameraConfig) -> Result<()> {
+        let notified = self.config_notify.notified();
+        self.send_ctrl(method::CONFIGURE, &cfg.encode()).await?;
+        self.state.write().await.config = cfg;
+        let _ = tokio::time::timeout(Duration::from_millis(800), notified).await;
+        Ok(())
+    }
+
+    /// Mutate the cached `CameraConfig` and push the updated configuration to the camera.
+    pub async fn update_config<F: FnOnce(&mut CameraConfig)>(&self, f: F) -> Result<CameraConfig> {
+        let mut cfg = self.state.read().await.config;
+        f(&mut cfg);
+        self.configure(cfg).await?;
+        Ok(cfg)
+    }
+
     /// Set absolute native motor coordinates (any `None` axis is untouched).
     pub async fn set_ptzf(&self, pan: Option<i64>, tilt: Option<i64>, zoom: Option<i64>, focus: Option<i64>) -> Result<()> {
         let caps = self.state.read().await.caps.clone();
@@ -723,6 +921,15 @@ impl DoricClient {
         self.send_ctrl(method::SET_PTZF, &params).await
     }
 
+    /// Combined optical + 2x digital pan/tilt/zoom (`pan_tilt_optical_digital`, `0x02`).
+    pub async fn set_pt_optical_digital(&self, pan: f32, tilt: f32, optical_zoom: f32, digital_zoom: f32) -> Result<()> {
+        let mut params = Vec::with_capacity(16);
+        for v in [pan, tilt, optical_zoom, digital_zoom] {
+            params.extend_from_slice(&v.to_be_bytes());
+        }
+        self.send_ctrl(method::PAN_TILT_OPTICAL_DIGITAL, &params).await
+    }
+
     /// Move to normalised coordinates: pan (-1=left..+1=right), tilt (-1=down..+1=up), zoom (0=wide..1=tele).
     pub async fn goto_norm(&self, pan: Option<f64>, tilt: Option<f64>, zoom: Option<f64>) -> Result<()> {
         let caps = self.state.read().await.caps.clone();
@@ -733,7 +940,6 @@ impl DoricClient {
     }
 
     /// Continuous pan/tilt drive. `pan_dir`: -1=left, 0=stop, +1=right; `tilt_dir`: -1=down, 0=stop, +1=up.
-    /// Speeds are clamped to `1..=15`.
     pub async fn drive_pt(&self, pan_dir: i8, tilt_dir: i8, pan_speed: i64, tilt_speed: i64) -> Result<()> {
         let ps = pan_speed.clamp(1, 15);
         let ts = tilt_speed.clamp(1, 15);
@@ -821,6 +1027,10 @@ impl DoricClient {
         self.send_ctrl(method::FOCUS_TRIGGER_AUTO, &[]).await
     }
 
+    pub async fn set_focus_distance(&self, distance_m: f32) -> Result<()> {
+        self.send_ctrl(method::SET_FOCUS_DISTANCE, &distance_m.to_be_bytes()).await
+    }
+
     pub async fn stop_all(&self) -> Result<()> {
         let _ = self.send_ctrl(method::RAMP_PT_STOP, &[]).await;
         let _ = self.send_ctrl(method::RAMP_ZOOM_STOP, &[]).await;
@@ -833,8 +1043,55 @@ impl DoricClient {
         self.set_ptzf(Some(0), Some(0), z, None).await
     }
 
+    pub async fn osd_show_text(&self, text: &str, x: i64, y: i64, width: i64, height: i64) -> Result<()> {
+        let mut params = Vec::with_capacity(text.len() + 16);
+        enc_bytes(text.as_bytes(), &mut params);
+        enc_svar(x, &mut params);
+        enc_svar(y, &mut params);
+        enc_svar(width, &mut params);
+        enc_svar(height, &mut params);
+        self.send_ctrl(method::OSD_SHOW_TEXT, &params).await
+    }
+
+    pub async fn osd_draw_square(&self, x: i64, y: i64, width: i64, height: i64, filled: bool) -> Result<()> {
+        let mut params = Vec::with_capacity(16);
+        enc_svar(x, &mut params);
+        enc_svar(y, &mut params);
+        enc_svar(width, &mut params);
+        enc_svar(height, &mut params);
+        params.push(u8::from(filled));
+        self.send_ctrl(method::OSD_DRAW_SQUARE, &params).await
+    }
+
     pub async fn osd_clear(&self) -> Result<()> {
         self.send_ctrl(method::OSD_CLEAR, &[]).await
+    }
+
+    pub async fn set_hunter_mode(&self, enabled: bool) -> Result<()> {
+        self.send_ctrl(if enabled { method::ENABLE_HUNTER_MODE } else { method::DISABLE_HUNTER_MODE }, &[]).await
+    }
+
+    pub async fn hunter_crop(&self, x: i64, y: i64, width: i64, height: i64) -> Result<()> {
+        let mut params = Vec::with_capacity(16);
+        enc_svar(x, &mut params);
+        enc_svar(y, &mut params);
+        enc_svar(width, &mut params);
+        enc_svar(height, &mut params);
+        self.send_ctrl(method::HUNTER_CROP, &params).await
+    }
+
+    pub async fn set_speakertrack(&self, enabled: bool) -> Result<()> {
+        self.send_ctrl(if enabled { method::ENABLE_SPEAKERTRACK } else { method::DISABLE_SPEAKERTRACK }, &[]).await
+    }
+
+    pub async fn start_face_detection(&self) -> Result<()> {
+        self.send_ctrl(method::START_FACE_DETECTION, &[]).await
+    }
+
+    pub async fn set_system_led(&self, mode: i64) -> Result<()> {
+        let mut params = Vec::with_capacity(4);
+        enc_svar(mode, &mut params);
+        self.send_ctrl(method::SET_SYSTEM_LED, &params).await
     }
 
     pub async fn set_call_led(&self, led: CallLed) -> Result<()> {
@@ -860,6 +1117,86 @@ impl DoricClient {
     }
 }
 
+// ----------------------------------------------------------------- CameraPool
+
+/// Named camera entry in a multi-camera pool (VISCA addresses 1..=7).
+#[derive(Clone)]
+pub struct NamedCamera {
+    pub id: u8,
+    pub name: String,
+    pub client: DoricClient,
+}
+
+#[derive(Clone)]
+pub struct CameraPool {
+    cameras: Arc<Vec<NamedCamera>>,
+}
+
+impl CameraPool {
+    #[cfg(test)]
+    pub fn from_cameras(cameras: Vec<NamedCamera>) -> Result<Self> {
+        if cameras.is_empty() {
+            bail!("at least one camera must be configured");
+        }
+        Ok(Self { cameras: Arc::new(cameras) })
+    }
+
+    /// Connect to one or more cameras given as `host[:port]` or `name=host[:port]`.
+    pub async fn connect_all(specs: &[String]) -> Result<Self> {
+        if specs.is_empty() {
+            bail!("at least one camera address is required");
+        }
+        let mut cameras = Vec::with_capacity(specs.len());
+        for (idx, spec) in specs.iter().enumerate() {
+            let (opt_name, target) = parse_named_camera(spec);
+            let id = (idx + 1) as u8;
+            let name = opt_name.unwrap_or_else(|| format!("cam{id}"));
+            let client = DoricClient::connect(&target)
+                .await
+                .with_context(|| format!("connecting to camera '{name}' ({target})"))?;
+            cameras.push(NamedCamera { id, name, client });
+        }
+        Ok(Self { cameras: Arc::new(cameras) })
+    }
+
+    pub fn list(&self) -> &[NamedCamera] {
+        &self.cameras
+    }
+
+    pub fn by_id(&self, id: u8) -> Option<&NamedCamera> {
+        self.cameras.iter().find(|c| c.id == id)
+    }
+
+    /// Resolve a camera by name, numeric ID (`"1"`), or default to camera 1 if `None`.
+    pub fn resolve(&self, selector: Option<&str>) -> Result<&NamedCamera> {
+        let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.cameras.first().context("no cameras connected");
+        };
+        if let Ok(id) = sel.parse::<u8>()
+            && let Some(cam) = self.by_id(id)
+        {
+            return Ok(cam);
+        }
+        if let Some(cam) = self.cameras.iter().find(|c| c.name.eq_ignore_ascii_case(sel)) {
+            return Ok(cam);
+        }
+        let names: Vec<String> = self.cameras.iter().map(|c| format!("{} ({})", c.id, c.name)).collect();
+        bail!("unknown camera '{sel}'; available: {}", names.join(", "))
+    }
+
+    pub async fn stop_all(&self) {
+        for cam in self.cameras.iter() {
+            let _ = cam.client.stop_all().await;
+        }
+    }
+
+    pub async fn close_all(&self) {
+        for cam in self.cameras.iter() {
+            cam.client.close().await;
+        }
+    }
+}
+
 async fn read_uvar_async<R: AsyncRead + Unpin>(r: &mut R) -> Result<u64> {
     let mut v = 0u64;
     for _ in 0..10 {
@@ -872,6 +1209,7 @@ async fn read_uvar_async<R: AsyncRead + Unpin>(r: &mut R) -> Result<u64> {
     bail!("DORIC uvarint exceeds 10 bytes")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_callback(
     body: &[u8],
     obs_svc: u64,
@@ -880,6 +1218,7 @@ async fn handle_callback(
     pos_notify: &Arc<Notify>,
     status_notify: &Arc<Notify>,
     caps_notify: &Arc<Notify>,
+    config_notify: &Arc<Notify>,
 ) -> Result<()> {
     let mut bo = 0usize;
     let Some((svc, u)) = dec_uvar(&body[bo..])? else { return Ok(()) };
@@ -900,6 +1239,19 @@ async fn handle_callback(
         return Ok(());
     }
     match mid {
+        obs::ON_FACES => {
+            if let Ok(faces) = parse_faces(params) {
+                state.write().await.faces = faces;
+            }
+        }
+        obs::ON_MOTION_REPORT => {
+            if let Ok(grid) = parse_motion_report(params) {
+                state.write().await.motion = Some(grid);
+            }
+        }
+        obs::ON_CONFIG_COMPLETE => {
+            config_notify.notify_waiters();
+        }
         obs::ON_CAPABILITIES => {
             if let Ok(c) = parse_capabilities(params) {
                 state.write().await.caps = c;
@@ -920,7 +1272,9 @@ async fn handle_callback(
         }
         obs::ON_VIDEO_FORMAT => {
             if let Ok(Some((vf, _))) = dec_svar(params) {
-                state.write().await.video_format = Some(vf);
+                let mut st = state.write().await;
+                st.video_format = Some(vf);
+                st.config.video_format = vf;
             }
         }
         _ => {}
@@ -938,8 +1292,6 @@ pub struct DiscoveredCamera {
 }
 
 /// Probe IPv6 link-local multicast (`ff02::1:13491`) using Cisco's NOD protocol.
-/// Note: cameras previously paired with a codec may disable NOD while still
-/// answering directly on TCP port 13496.
 pub async fn discover_nod(timeout: Duration) -> Result<Vec<DiscoveredCamera>> {
     let sock = UdpSocket::bind("[::]:0").await.context("binding IPv6 UDP socket")?;
     let dest: SocketAddr = format!("[ff02::1]:{NOD_PORT}").parse()?;
@@ -1030,13 +1382,34 @@ mod tests {
     }
 
     #[test]
+    fn config_encoding_matches_capture() {
+        let bytes = CameraConfig::default().encode();
+        assert_eq!(bytes, vec![1, 0, 1, 0, 1, 0, 0, 2, 2, 1, 0, 1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn parse_real_face_and_motion_packets() {
+        // Real on_faces payload: 1 face at (946, 676), size=41, conf=6, seq=2479.
+        let face_pkt = [0x01, 0x87, 0x32, 0x85, 0x24, 0x29, 0x06, 0x93, 0x2f];
+        let faces = parse_faces(&face_pkt).unwrap();
+        assert_eq!(faces.len(), 1);
+        assert_eq!(faces[0], FaceDetection { x: 946, y: 676, size: 41, confidence: 6, seq: 2479 });
+
+        let mut motion = vec![0x83, 0x24]; // 420 cells
+        motion.extend(std::iter::repeat_n(0u8, 420));
+        motion[2 + 14 + 7 * 28] = 1; // center-ish cell
+        let g = parse_motion_report(&motion).unwrap();
+        assert_eq!((g.cols, g.rows, g.active_cells), (28, 15, 1));
+        let (cx, cy) = g.centroid().unwrap();
+        assert!((cx - 0.5).abs() < 0.05 && (cy - 0.5).abs() < 0.05);
+    }
+
+    #[test]
     fn nod_indication_decode() {
         let mut pkt = b"NOD\x02".to_vec();
-        // name = "hal01" (5 bytes + 3 pad)
         pkt.extend_from_slice(&0x0010u16.to_be_bytes());
         pkt.extend_from_slice(&5u16.to_be_bytes());
         pkt.extend_from_slice(b"hal01\0\0\0");
-        // device_type = 2
         pkt.extend_from_slice(&0x0011u16.to_be_bytes());
         pkt.extend_from_slice(&4u16.to_be_bytes());
         pkt.extend_from_slice(&2u32.to_be_bytes());

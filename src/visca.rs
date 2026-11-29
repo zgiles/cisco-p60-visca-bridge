@@ -1,10 +1,15 @@
-//! VISCA-TCP and VISCA-over-IP (UDP) bridge server backed by `DoricClient`.
+//! Multi-camera VISCA-TCP and VISCA-over-IP (UDP) bridge server backed by `CameraPool`.
 //!
-//! TCP clients are auto-detected per packet:
-//! * **Raw TCP VISCA**: `8x ... FF` (PTZOptics, OBS VISCA, standard TCP VISCA controllers)
-//! * **VISCA-over-IP over TCP**: Sony 8-byte header (`01 00/01 10/02 00`, length, seq)
-//!
-//! Optional UDP listener speaks standard Sony VISCA-over-IP (default port 52381).
+//! * **Native VISCA addressing (`0x81..0x87`, broadcast `0x88`)**: routes commands
+//!   to cameras 1..7 on a single port, replying with the corresponding source byte
+//!   (`0x90` for camera 1, `0xA0` for camera 2, …, `0xF0` for camera 7).
+//! * **Per-camera port mode**: optional dedicated port per camera where `0x81`
+//!   addresses that specific camera (for controllers hardcoded to address 1).
+//! * **Protocol auto-detection on TCP**: accepts both raw `8x ... FF` VISCA and
+//!   Sony 8-byte VISCA-over-IP framing on the same TCP listener.
+//! * **Full PTZ + Sony VISCA imaging controls**: pan/tilt/zoom/focus, presets,
+//!   power, plus picture flip, mirror (LR reverse), backlight, white balance,
+//!   auto-exposure / brightness, exposure compensation, IR mode, OSD off, and tally LED.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -17,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-use crate::doric::{DoricClient, NativePosition};
+use crate::doric::{CallLed, CameraPool, DoricClient, NativePosition};
 
 pub const VOIP_COMMAND: u16 = 0x0100;
 pub const VOIP_INQUIRY: u16 = 0x0110;
@@ -85,37 +90,44 @@ pub fn voip_parse(d: &[u8]) -> Option<(u16, u32, &[u8])> {
     Some((kind, seq, p))
 }
 
+/// Multi-camera preset store (`camera_name -> preset_number -> NativePosition`).
+/// Also reads legacy flat `{ "1": { ... } }` files under `"cam1"`.
 pub struct PresetStore {
     path: Option<PathBuf>,
-    map: BTreeMap<u8, NativePosition>,
+    cameras: BTreeMap<String, BTreeMap<u8, NativePosition>>,
 }
 
 impl PresetStore {
     pub fn load(path: Option<PathBuf>) -> Self {
-        let map = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        Self { path, map }
+        let mut cameras: BTreeMap<String, BTreeMap<u8, NativePosition>> = BTreeMap::new();
+        if let Some(bytes) = path.as_ref().and_then(|p| std::fs::read(p).ok()) {
+            if let Ok(nested) = serde_json::from_slice::<BTreeMap<String, BTreeMap<u8, NativePosition>>>(&bytes) {
+                cameras = nested;
+            } else if let Ok(flat) = serde_json::from_slice::<BTreeMap<u8, NativePosition>>(&bytes) {
+                cameras.insert("cam1".to_string(), flat);
+            }
+        }
+        Self { path, cameras }
     }
 
-    pub fn save_preset(&mut self, n: u8, pos: NativePosition) {
-        self.map.insert(n, pos);
+    pub fn save_preset(&mut self, cam_key: &str, n: u8, pos: NativePosition) {
+        self.cameras.entry(cam_key.to_string()).or_default().insert(n, pos);
         self.flush();
     }
 
-    pub fn remove_preset(&mut self, n: u8) {
-        self.map.remove(&n);
+    pub fn remove_preset(&mut self, cam_key: &str, n: u8) {
+        if let Some(m) = self.cameras.get_mut(cam_key) {
+            m.remove(&n);
+        }
         self.flush();
     }
 
-    pub fn get(&self, n: u8) -> Option<NativePosition> {
-        self.map.get(&n).copied()
+    pub fn get(&self, cam_key: &str, n: u8) -> Option<NativePosition> {
+        self.cameras.get(cam_key).and_then(|m| m.get(&n)).copied()
     }
 
-    pub fn list(&self) -> Vec<u8> {
-        self.map.keys().copied().collect()
+    pub fn list(&self, cam_key: &str) -> Vec<u8> {
+        self.cameras.get(cam_key).map(|m| m.keys().copied().collect()).unwrap_or_default()
     }
 
     fn flush(&self) {
@@ -123,7 +135,7 @@ impl PresetStore {
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(json) = serde_json::to_vec_pretty(&self.map)
+        if let Ok(json) = serde_json::to_vec_pretty(&self.cameras)
             && let Err(e) = std::fs::write(p, json)
         {
             warn!("failed to write presets to {}: {e}", p.display());
@@ -131,39 +143,52 @@ impl PresetStore {
     }
 }
 
-/// Shared VISCA-to-DORIC translator.
+/// Shared VISCA-to-DORIC translator supporting 1..=7 cameras via native VISCA addressing.
 #[derive(Clone)]
 pub struct ViscaBridge {
-    camera: DoricClient,
+    pool: CameraPool,
+    /// When `Some(id)`, every non-broadcast VISCA address (`0x81..0x87`) routes to this camera ID.
+    pinned_camera_id: Option<u8>,
     ranges: ViscaRanges,
     presets: Arc<Mutex<PresetStore>>,
-    autofocus: Arc<Mutex<bool>>,
+    autofocus: Arc<Mutex<BTreeMap<u8, bool>>>,
 }
 
 impl ViscaBridge {
-    pub fn new(camera: DoricClient, ranges: ViscaRanges, presets_file: Option<PathBuf>) -> Self {
+    pub fn new(pool: CameraPool, ranges: ViscaRanges, presets: Arc<Mutex<PresetStore>>) -> Self {
+        Self { pool, pinned_camera_id: None, ranges, presets, autofocus: Arc::new(Mutex::new(BTreeMap::new())) }
+    }
+
+    /// Create a per-camera view where address `0x81` routes directly to `camera_id`.
+    pub fn pinned_to(&self, camera_id: u8) -> Self {
         Self {
-            camera,
-            ranges,
-            presets: Arc::new(Mutex::new(PresetStore::load(presets_file))),
-            autofocus: Arc::new(Mutex::new(true)),
+            pool: self.pool.clone(),
+            pinned_camera_id: Some(camera_id),
+            ranges: self.ranges,
+            presets: self.presets.clone(),
+            autofocus: self.autofocus.clone(),
         }
     }
 
-    pub fn camera(&self) -> &DoricClient {
-        &self.camera
+    pub fn pool(&self) -> &CameraPool {
+        &self.pool
     }
 
-    fn ack_and_complete() -> Vec<Vec<u8>> {
-        vec![vec![0x90, 0x41, 0xFF], vec![0x90, 0x51, 0xFF]]
+    fn reply_header(addr: u8) -> u8 {
+        ((addr.clamp(1, 7) + 8) << 4) & 0xF0
     }
 
-    fn err_syntax() -> Vec<Vec<u8>> {
-        vec![vec![0x90, 0x60, 0x02, 0xFF]]
+    fn ack_and_complete(addr: u8) -> Vec<Vec<u8>> {
+        let h = Self::reply_header(addr);
+        vec![vec![h, 0x41, 0xFF], vec![h, 0x51, 0xFF]]
     }
 
-    fn err_not_executable() -> Vec<Vec<u8>> {
-        vec![vec![0x90, 0x61, 0x41, 0xFF]]
+    fn err_syntax(addr: u8) -> Vec<Vec<u8>> {
+        vec![vec![Self::reply_header(addr), 0x60, 0x02, 0xFF]]
+    }
+
+    fn err_not_executable(addr: u8) -> Vec<Vec<u8>> {
+        vec![vec![Self::reply_header(addr), 0x61, 0x41, 0xFF]]
     }
 
     fn map_pt_speed(&self, visca_speed: u8, visca_max: u8) -> i64 {
@@ -180,89 +205,123 @@ impl ViscaBridge {
     /// Returns `(replies, started_continuous_drive)`.
     pub async fn handle_visca(&self, msg: &[u8]) -> (Vec<Vec<u8>>, bool) {
         if msg.len() < 3 || (msg[0] & 0x80) == 0 || *msg.last().unwrap() != 0xFF {
-            return (Self::err_syntax(), false);
+            return (Self::err_syntax(1), false);
         }
 
-        // Broadcast address set: 88 30 01 FF
+        let dest = msg[0] & 0x0F;
+
+        // Broadcast address set: 88 30 01 FF -> report chain length + 1
         if msg == [0x88, 0x30, 0x01, 0xFF] {
-            return (vec![vec![0x88, 0x30, 0x02, 0xFF]], false);
+            let count = if self.pinned_camera_id.is_some() { 1u8 } else { self.pool.list().len().min(7) as u8 };
+            return (vec![vec![0x88, 0x30, count + 1, 0xFF]], false);
         }
+
+        // Broadcast command (0x88): apply to all cameras in scope, no ACK per VISCA spec (except IF_Clear).
+        if dest == 0x08 {
+            if msg.len() == 5 && msg[1..4] == [0x01, 0x00, 0x01] {
+                return (vec![vec![0x88, 0x01, 0x00, 0x01, 0xFF]], false);
+            }
+            if msg[1] == 0x01 {
+                let mut any_drive = false;
+                let targets: Vec<(u8, String, DoricClient)> = match self.pinned_camera_id {
+                    Some(id) => self
+                        .pool
+                        .by_id(id)
+                        .map(|c| vec![(c.id, c.name.clone(), c.client.clone())])
+                        .unwrap_or_default(),
+                    None => self.pool.list().iter().map(|c| (c.id, c.name.clone(), c.client.clone())).collect(),
+                };
+                for (id, name, client) in targets {
+                    let (_, drv) = self.handle_command(id, &name, &client, &msg[2..msg.len() - 1]).await;
+                    any_drive |= drv;
+                }
+                return (Vec::new(), any_drive);
+            }
+            return (Vec::new(), false);
+        }
+
+        let target_id = self.pinned_camera_id.unwrap_or(dest);
+        let reply_addr = if self.pinned_camera_id.is_some() { dest.clamp(1, 7) } else { target_id.clamp(1, 7) };
+        let Some(cam) = self.pool.by_id(target_id) else {
+            return (Self::err_not_executable(reply_addr), false);
+        };
+
         // IF_Clear: 8x 01 00 01 FF
         if msg.len() == 5 && msg[1..4] == [0x01, 0x00, 0x01] {
-            return (vec![vec![0x90, 0x50, 0xFF]], false);
+            return (vec![vec![Self::reply_header(reply_addr), 0x50, 0xFF]], false);
         }
         // Command cancel: 8x 2y FF
         if msg.len() == 3 && (msg[1] & 0xF0) == 0x20 {
-            let _ = self.camera.stop_all().await;
-            return (vec![vec![0x90, 0x60 | (msg[1] & 0x0F), 0x04, 0xFF]], false);
+            let _ = cam.client.stop_all().await;
+            return (vec![vec![Self::reply_header(reply_addr), 0x60 | (msg[1] & 0x0F), 0x04, 0xFF]], false);
         }
 
         match msg[1] {
-            0x01 => self.handle_command(&msg[2..msg.len() - 1]).await,
-            0x09 => (self.handle_inquiry(&msg[2..msg.len() - 1]).await, false),
-            _ => (Self::err_syntax(), false),
+            0x01 => self.handle_command(reply_addr, &cam.name, &cam.client, &msg[2..msg.len() - 1]).await,
+            0x09 => (self.handle_inquiry(reply_addr, &cam.client, &msg[2..msg.len() - 1]).await, false),
+            _ => (Self::err_syntax(reply_addr), false),
         }
     }
 
-    async fn handle_command(&self, body: &[u8]) -> (Vec<Vec<u8>>, bool) {
+    async fn handle_command(&self, addr: u8, cam_name: &str, camera: &DoricClient, body: &[u8]) -> (Vec<Vec<u8>>, bool) {
         match body {
             // Pan-Tilt Drive: 06 01 vv ww pp tt
             [0x06, 0x01, vv, ww, pp, tt] => {
                 let pdir = match pp {
-                    0x01 => -1i8, // left
-                    0x02 => 1i8,  // right
-                    0x03 => 0i8,  // stop
-                    _ => return (Self::err_syntax(), false),
+                    0x01 => -1i8,
+                    0x02 => 1i8,
+                    0x03 => 0i8,
+                    _ => return (Self::err_syntax(addr), false),
                 };
                 let tdir = match tt {
-                    0x01 => 1i8,  // up
-                    0x02 => -1i8, // down
-                    0x03 => 0i8,  // stop
-                    _ => return (Self::err_syntax(), false),
+                    0x01 => 1i8,
+                    0x02 => -1i8,
+                    0x03 => 0i8,
+                    _ => return (Self::err_syntax(addr), false),
                 };
                 let ps = self.map_pt_speed(*vv, 0x18);
                 let ts = self.map_pt_speed(*ww, 0x14);
-                match self.camera.drive_pt(pdir, tdir, ps, ts).await {
-                    Ok(()) => (Self::ack_and_complete(), pdir != 0 || tdir != 0),
+                match camera.drive_pt(pdir, tdir, ps, ts).await {
+                    Ok(()) => (Self::ack_and_complete(addr), pdir != 0 || tdir != 0),
                     Err(e) => {
                         warn!("DORIC drive_pt failed: {e}");
-                        (Self::err_not_executable(), false)
+                        (Self::err_not_executable(addr), false)
                     }
                 }
             }
 
-            // Pan-Tilt Absolute (4-nibble): 06 02 vv ww p0 p1 p2 p3 t0 t1 t2 t3
+            // Pan-Tilt Absolute: 06 02 vv ww p0 p1 p2 p3 t0 t1 t2 t3
             [0x06, 0x02, _vv, _ww, p0, p1, p2, p3, t0, t1, t2, t3] => {
                 let (Some(p), Some(t)) = (from_nibbles(&[*p0, *p1, *p2, *p3]), from_nibbles(&[*t0, *t1, *t2, *t3])) else {
-                    return (Self::err_syntax(), false);
+                    return (Self::err_syntax(addr), false);
                 };
                 let pan_norm = (p as i16 as f64 / self.ranges.pan_max as f64).clamp(-1.0, 1.0);
                 let tilt_norm = (t as i16 as f64 / self.ranges.tilt_max as f64).clamp(-1.0, 1.0);
-                match self.camera.goto_norm(Some(pan_norm), Some(tilt_norm), None).await {
-                    Ok(()) => (Self::ack_and_complete(), false),
-                    Err(_) => (Self::err_not_executable(), false),
+                match camera.goto_norm(Some(pan_norm), Some(tilt_norm), None).await {
+                    Ok(()) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
                 }
             }
 
-            // Pan-Tilt Relative (4-nibble): 06 03 vv ww p0 p1 p2 p3 t0 t1 t2 t3
+            // Pan-Tilt Relative: 06 03 vv ww p0 p1 p2 p3 t0 t1 t2 t3
             [0x06, 0x03, _vv, _ww, p0, p1, p2, p3, t0, t1, t2, t3] => {
                 let (Some(dp), Some(dt)) = (from_nibbles(&[*p0, *p1, *p2, *p3]), from_nibbles(&[*t0, *t1, *t2, *t3])) else {
-                    return (Self::err_syntax(), false);
+                    return (Self::err_syntax(addr), false);
                 };
-                let st = self.camera.state().await;
+                let st = camera.state().await;
                 let (cur_p, cur_t, _, _) = st.norm_position().unwrap_or((0.0, 0.0, 0.0, 0.0));
                 let np = (cur_p + (dp as i16 as f64 / self.ranges.pan_max as f64)).clamp(-1.0, 1.0);
                 let nt = (cur_t + (dt as i16 as f64 / self.ranges.tilt_max as f64)).clamp(-1.0, 1.0);
-                match self.camera.goto_norm(Some(np), Some(nt), None).await {
-                    Ok(()) => (Self::ack_and_complete(), false),
-                    Err(_) => (Self::err_not_executable(), false),
+                match camera.goto_norm(Some(np), Some(nt), None).await {
+                    Ok(()) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
                 }
             }
 
             // Pan-Tilt Home / Reset: 06 04 | 06 05
-            [0x06, 0x04] | [0x06, 0x05] => match self.camera.home(false).await {
-                Ok(()) => (Self::ack_and_complete(), false),
-                Err(_) => (Self::err_not_executable(), false),
+            [0x06, 0x04] | [0x06, 0x05] => match camera.home(false).await {
+                Ok(()) => (Self::ack_and_complete(addr), false),
+                Err(_) => (Self::err_not_executable(addr), false),
             },
 
             // Zoom Drive: 04 07 xx
@@ -273,21 +332,21 @@ impl ViscaBridge {
                     0x03 => (-1i8, self.map_zoom_speed(3)),
                     c if (0x20..=0x27).contains(&c) => (1i8, self.map_zoom_speed(c & 0x07)),
                     c if (0x30..=0x37).contains(&c) => (-1i8, self.map_zoom_speed(c & 0x07)),
-                    _ => return (Self::err_syntax(), false),
+                    _ => return (Self::err_syntax(addr), false),
                 };
-                match self.camera.drive_zoom(dir, spd).await {
-                    Ok(()) => (Self::ack_and_complete(), dir != 0),
-                    Err(_) => (Self::err_not_executable(), false),
+                match camera.drive_zoom(dir, spd).await {
+                    Ok(()) => (Self::ack_and_complete(addr), dir != 0),
+                    Err(_) => (Self::err_not_executable(addr), false),
                 }
             }
 
             // Zoom Direct: 04 47 z0 z1 z2 z3
             [0x04, 0x47, z0, z1, z2, z3] => {
-                let Some(z) = from_nibbles(&[*z0, *z1, *z2, *z3]) else { return (Self::err_syntax(), false) };
+                let Some(z) = from_nibbles(&[*z0, *z1, *z2, *z3]) else { return (Self::err_syntax(addr), false) };
                 let u = (z as f64 / self.ranges.zoom_max as f64).clamp(0.0, 1.0);
-                match self.camera.goto_norm(None, None, Some(u)).await {
-                    Ok(()) => (Self::ack_and_complete(), false),
-                    Err(_) => (Self::err_not_executable(), false),
+                match camera.goto_norm(None, None, Some(u)).await {
+                    Ok(()) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
                 }
             }
 
@@ -299,94 +358,243 @@ impl ViscaBridge {
                     0x03 => (-1i8, self.map_zoom_speed(3)),
                     c if (0x20..=0x27).contains(&c) => (1i8, self.map_zoom_speed(c & 0x07)),
                     c if (0x30..=0x37).contains(&c) => (-1i8, self.map_zoom_speed(c & 0x07)),
-                    _ => return (Self::err_syntax(), false),
+                    _ => return (Self::err_syntax(addr), false),
                 };
-                match self.camera.drive_focus(dir, spd).await {
-                    Ok(()) => (Self::ack_and_complete(), dir != 0),
-                    Err(_) => (Self::err_not_executable(), false),
+                match camera.drive_focus(dir, spd).await {
+                    Ok(()) => (Self::ack_and_complete(addr), dir != 0),
+                    Err(_) => (Self::err_not_executable(addr), false),
                 }
             }
 
             // Focus Auto / Manual / Toggle: 04 38 02|03|10
             [0x04, 0x38, mode] => {
+                let mut af_map = self.autofocus.lock().await;
+                let cur = *af_map.get(&addr).unwrap_or(&true);
                 let on = match *mode {
                     0x02 => true,
                     0x03 => false,
-                    0x10 => !*self.autofocus.lock().await,
-                    _ => return (Self::err_syntax(), false),
+                    0x10 => !cur,
+                    _ => return (Self::err_syntax(addr), false),
                 };
-                *self.autofocus.lock().await = on;
+                af_map.insert(addr, on);
+                drop(af_map);
                 if on {
-                    let _ = self.camera.focus_auto().await;
+                    let _ = camera.focus_auto().await;
                 }
-                (Self::ack_and_complete(), false)
+                let _ = camera.update_config(|c| c.focus_mode = if on { 1 } else { 0 }).await;
+                (Self::ack_and_complete(addr), false)
             }
 
             // Focus One-Push: 04 18 01
-            [0x04, 0x18, 0x01] => match self.camera.focus_auto().await {
-                Ok(()) => (Self::ack_and_complete(), false),
-                Err(_) => (Self::err_not_executable(), false),
+            [0x04, 0x18, 0x01] => match camera.focus_auto().await {
+                Ok(()) => (Self::ack_and_complete(addr), false),
+                Err(_) => (Self::err_not_executable(addr), false),
             },
 
             // Focus Direct: 04 48 f0 f1 f2 f3
             [0x04, 0x48, f0, f1, f2, f3] => {
-                let Some(f) = from_nibbles(&[*f0, *f1, *f2, *f3]) else { return (Self::err_syntax(), false) };
+                let Some(f) = from_nibbles(&[*f0, *f1, *f2, *f3]) else { return (Self::err_syntax(addr), false) };
                 let u = ((f as f64 - self.ranges.focus_min as f64)
                     / (self.ranges.focus_max as f64 - self.ranges.focus_min as f64))
                     .clamp(0.0, 1.0);
-                let caps = self.camera.state().await.caps;
+                let caps = camera.state().await.caps;
                 let native_f = caps.focus.dev_of_unit(u);
-                *self.autofocus.lock().await = false;
-                match self.camera.set_ptzf(None, None, None, Some(native_f)).await {
-                    Ok(()) => (Self::ack_and_complete(), false),
-                    Err(_) => (Self::err_not_executable(), false),
+                self.autofocus.lock().await.insert(addr, false);
+                match camera.set_ptzf(None, None, None, Some(native_f)).await {
+                    Ok(()) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
                 }
             }
 
             // Memory Preset: 04 3F op n (0=reset, 1=set, 2=recall)
             [0x04, 0x3F, op, n] => match *op {
                 0x00 => {
-                    self.presets.lock().await.remove_preset(*n);
-                    (Self::ack_and_complete(), false)
+                    self.presets.lock().await.remove_preset(cam_name, *n);
+                    (Self::ack_and_complete(addr), false)
                 }
-                0x01 => match self.camera.refresh_position().await {
+                0x01 => match camera.refresh_position().await {
                     Ok(pos) => {
-                        self.presets.lock().await.save_preset(*n, pos);
-                        (Self::ack_and_complete(), false)
+                        self.presets.lock().await.save_preset(cam_name, *n, pos);
+                        (Self::ack_and_complete(addr), false)
                     }
-                    Err(_) => (Self::err_not_executable(), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
                 },
                 0x02 => {
-                    let pos = self.presets.lock().await.get(*n);
-                    let Some(pos) = pos else { return (Self::err_not_executable(), false) };
-                    match self.camera.set_ptzf(Some(pos.pan), Some(pos.tilt), Some(pos.zoom), None).await {
-                        Ok(()) => (Self::ack_and_complete(), false),
-                        Err(_) => (Self::err_not_executable(), false),
+                    let pos = self.presets.lock().await.get(cam_name, *n);
+                    let Some(pos) = pos else { return (Self::err_not_executable(addr), false) };
+                    match camera.set_ptzf(Some(pos.pan), Some(pos.tilt), Some(pos.zoom), None).await {
+                        Ok(()) => (Self::ack_and_complete(addr), false),
+                        Err(_) => (Self::err_not_executable(addr), false),
                     }
                 }
-                _ => (Self::err_syntax(), false),
+                _ => (Self::err_syntax(addr), false),
             },
 
             // Power: 04 00 02 (on) | 03 (standby)
-            [0x04, 0x00, p] if *p == 0x02 || *p == 0x03 => match self.camera.power(*p == 0x02).await {
-                Ok(()) => (Self::ack_and_complete(), false),
-                Err(_) => (Self::err_not_executable(), false),
+            [0x04, 0x00, p] if *p == 0x02 || *p == 0x03 => match camera.power(*p == 0x02).await {
+                Ok(()) => (Self::ack_and_complete(addr), false),
+                Err(_) => (Self::err_not_executable(addr), false),
             },
 
-            _ => (Self::err_syntax(), false),
+            // --------------------------------- Sony VISCA imaging/output controls
+
+            // CAM_PictureFlip: 04 66 02 (on) | 03 (off)
+            [0x04, 0x66, p] if *p == 0x02 || *p == 0x03 => {
+                let mode = if *p == 0x02 { 0 } else { 1 };
+                match camera.update_config(|c| c.flip_mode = mode).await {
+                    Ok(_) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
+                }
+            }
+
+            // CAM_LR_Reverse (Mirror): 04 61 02 (on) | 03 (off)
+            [0x04, 0x61, p] if *p == 0x02 || *p == 0x03 => {
+                let mode = if *p == 0x02 { 0 } else { 1 };
+                match camera.update_config(|c| c.mirror_mode = mode).await {
+                    Ok(_) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
+                }
+            }
+
+            // CAM_BackLight: 04 33 02 (on) | 03 (off)
+            [0x04, 0x33, p] if *p == 0x02 || *p == 0x03 => {
+                let on = *p == 0x02;
+                match camera.update_config(|c| c.backlight_on = on).await {
+                    Ok(_) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
+                }
+            }
+
+            // CAM_WB: 04 35 00 (auto) | 05 (manual)
+            [0x04, 0x35, p] if *p == 0x00 || *p == 0x05 => {
+                let auto = *p == 0x00;
+                match camera.update_config(|c| c.whitebalance_auto = auto).await {
+                    Ok(_) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
+                }
+            }
+
+            // CAM_AE: 04 39 00 (full auto) | 03 (manual) | 0D (bright)
+            [0x04, 0x39, p] if matches!(*p, 0x00 | 0x03 | 0x0D) => {
+                let auto = *p == 0x00;
+                match camera.update_config(|c| c.brightness_auto = auto).await {
+                    Ok(_) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
+                }
+            }
+
+            // CAM_Bright: 04 0D 00 (reset) | 02 (up) | 03 (down)
+            [0x04, 0x0D, p] if matches!(*p, 0x00 | 0x02 | 0x03) => {
+                let res = camera
+                    .update_config(|c| {
+                        c.brightness_auto = false;
+                        match *p {
+                            0x00 => c.brightness_level = 0,
+                            0x02 => c.brightness_level = (c.brightness_level + 1).min(31),
+                            0x03 => c.brightness_level = (c.brightness_level - 1).max(0),
+                            _ => {}
+                        }
+                    })
+                    .await;
+                match res {
+                    Ok(_) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
+                }
+            }
+
+            // CAM_Bright Direct: 04 4D 00 00 0p 0q
+            [0x04, 0x4D, 0x00, 0x00, p, q] if *p <= 0x0F && *q <= 0x0F => {
+                let level = i64::from((*p << 4) | *q);
+                match camera
+                    .update_config(|c| {
+                        c.brightness_auto = false;
+                        c.brightness_level = level;
+                    })
+                    .await
+                {
+                    Ok(_) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
+                }
+            }
+
+            // CAM_ExpComp on/off: 04 3E 02 (on) | 03 (off -> reset to 0)
+            [0x04, 0x3E, p] if *p == 0x02 || *p == 0x03 => {
+                let res = if *p == 0x03 {
+                    camera.update_config(|c| c.exposure_compensation_level = 0).await.map(|_| ())
+                } else {
+                    Ok(())
+                };
+                match res {
+                    Ok(()) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
+                }
+            }
+
+            // CAM_ExpComp step: 04 0E 00 (reset) | 02 (up) | 03 (down)
+            [0x04, 0x0E, p] if matches!(*p, 0x00 | 0x02 | 0x03) => {
+                let res = camera
+                    .update_config(|c| match *p {
+                        0x00 => c.exposure_compensation_level = 0,
+                        0x02 => c.exposure_compensation_level = (c.exposure_compensation_level + 1).min(7),
+                        0x03 => c.exposure_compensation_level = (c.exposure_compensation_level - 1).max(-7),
+                        _ => {}
+                    })
+                    .await;
+                match res {
+                    Ok(_) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
+                }
+            }
+
+            // CAM_ExpComp Direct: 04 4E 00 00 0p 0q (0..14 centered at 7)
+            [0x04, 0x4E, 0x00, 0x00, p, q] if *p <= 0x0F && *q <= 0x0F => {
+                let raw = i64::from((*p << 4) | *q);
+                let level = (raw - 7).clamp(-7, 7);
+                match camera.update_config(|c| c.exposure_compensation_level = level).await {
+                    Ok(_) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
+                }
+            }
+
+            // CAM_ICR (IR mode): 04 01 02 (on) | 03 (off)
+            [0x04, 0x01, p] if *p == 0x02 || *p == 0x03 => {
+                let on = *p == 0x02;
+                match camera.update_config(|c| c.ir_mode_on = on).await {
+                    Ok(_) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
+                }
+            }
+
+            // CAM_Display (OSD off): 04 15 03
+            [0x04, 0x15, 0x03] => match camera.osd_clear().await {
+                Ok(()) => (Self::ack_and_complete(addr), false),
+                Err(_) => (Self::err_not_executable(addr), false),
+            },
+
+            // CAM_Tally (Call LED): 7E 01 0A 00 02 (on) | 03 (off)
+            [0x7E, 0x01, 0x0A, 0x00, p] if *p == 0x02 || *p == 0x03 => {
+                let led = if *p == 0x02 { CallLed::On } else { CallLed::Off };
+                match camera.set_call_led(led).await {
+                    Ok(()) => (Self::ack_and_complete(addr), false),
+                    Err(_) => (Self::err_not_executable(addr), false),
+                }
+            }
+
+            _ => (Self::err_syntax(addr), false),
         }
     }
 
-    async fn handle_inquiry(&self, body: &[u8]) -> Vec<Vec<u8>> {
+    async fn handle_inquiry(&self, addr: u8, camera: &DoricClient, body: &[u8]) -> Vec<Vec<u8>> {
+        let h = Self::reply_header(addr);
         match body {
             // Pan-Tilt Position Inquiry: 06 12
             [0x06, 0x12] => {
-                let _ = self.camera.refresh_position().await;
-                let st = self.camera.state().await;
+                let _ = camera.refresh_position().await;
+                let st = camera.state().await;
                 let (pan_n, tilt_n, _, _) = st.norm_position().unwrap_or((0.0, 0.0, 0.0, 0.0));
                 let vp = (pan_n * self.ranges.pan_max as f64).round() as i16;
                 let vt = (tilt_n * self.ranges.tilt_max as f64).round() as i16;
-                let mut r = vec![0x90, 0x50];
+                let mut r = vec![h, 0x50];
                 r.extend_from_slice(&nibbles(vp as u16));
                 r.extend_from_slice(&nibbles(vt as u16));
                 r.push(0xFF);
@@ -395,11 +603,11 @@ impl ViscaBridge {
 
             // Zoom Position Inquiry: 04 47
             [0x04, 0x47] => {
-                let _ = self.camera.refresh_position().await;
-                let st = self.camera.state().await;
+                let _ = camera.refresh_position().await;
+                let st = camera.state().await;
                 let (_, _, zoom_u, _) = st.norm_position().unwrap_or((0.0, 0.0, 0.0, 0.0));
                 let vz = (zoom_u * self.ranges.zoom_max as f64).round() as u16;
-                let mut r = vec![0x90, 0x50];
+                let mut r = vec![h, 0x50];
                 r.extend_from_slice(&nibbles(vz));
                 r.push(0xFF);
                 vec![r]
@@ -407,13 +615,13 @@ impl ViscaBridge {
 
             // Focus Position Inquiry: 04 48
             [0x04, 0x48] => {
-                let _ = self.camera.refresh_position().await;
-                let st = self.camera.state().await;
+                let _ = camera.refresh_position().await;
+                let st = camera.state().await;
                 let (_, _, _, focus_u) = st.norm_position().unwrap_or((0.0, 0.0, 0.0, 0.0));
                 let vf = (self.ranges.focus_min as f64
                     + focus_u * (self.ranges.focus_max as f64 - self.ranges.focus_min as f64))
                     .round() as u16;
-                let mut r = vec![0x90, 0x50];
+                let mut r = vec![h, 0x50];
                 r.extend_from_slice(&nibbles(vf));
                 r.push(0xFF);
                 vec![r]
@@ -421,21 +629,51 @@ impl ViscaBridge {
 
             // Focus Mode Inquiry: 04 38
             [0x04, 0x38] => {
-                let af = *self.autofocus.lock().await;
-                vec![vec![0x90, 0x50, if af { 0x02 } else { 0x03 }, 0xFF]]
+                let af = *self.autofocus.lock().await.get(&addr).unwrap_or(&true);
+                vec![vec![h, 0x50, if af { 0x02 } else { 0x03 }, 0xFF]]
             }
 
             // Power Inquiry: 04 00
             [0x04, 0x00] => {
-                let _ = self.camera.refresh_status().await;
-                let powered = self.camera.state().await.status.map(|s| s.powered).unwrap_or(true);
-                vec![vec![0x90, 0x50, if powered { 0x02 } else { 0x03 }, 0xFF]]
+                let _ = camera.refresh_status().await;
+                let powered = camera.state().await.status.map(|s| s.powered).unwrap_or(true);
+                vec![vec![h, 0x50, if powered { 0x02 } else { 0x03 }, 0xFF]]
+            }
+
+            // Imaging inquiries
+            [0x04, 0x66] => {
+                let cfg = camera.state().await.config;
+                vec![vec![h, 0x50, if cfg.flip_mode == 0 { 0x02 } else { 0x03 }, 0xFF]]
+            }
+            [0x04, 0x61] => {
+                let cfg = camera.state().await.config;
+                vec![vec![h, 0x50, if cfg.mirror_mode == 0 { 0x02 } else { 0x03 }, 0xFF]]
+            }
+            [0x04, 0x33] => {
+                let cfg = camera.state().await.config;
+                vec![vec![h, 0x50, if cfg.backlight_on { 0x02 } else { 0x03 }, 0xFF]]
+            }
+            [0x04, 0x35] => {
+                let cfg = camera.state().await.config;
+                vec![vec![h, 0x50, if cfg.whitebalance_auto { 0x00 } else { 0x05 }, 0xFF]]
+            }
+            [0x04, 0x39] => {
+                let cfg = camera.state().await.config;
+                vec![vec![h, 0x50, if cfg.brightness_auto { 0x00 } else { 0x03 }, 0xFF]]
+            }
+            [0x04, 0x01] => {
+                let cfg = camera.state().await.config;
+                vec![vec![h, 0x50, if cfg.ir_mode_on { 0x02 } else { 0x03 }, 0xFF]]
+            }
+            [0x04, 0x4E] => {
+                let raw = (camera.state().await.config.exposure_compensation_level + 7).clamp(0, 14) as u8;
+                vec![vec![h, 0x50, 0x00, 0x00, (raw >> 4) & 0x0F, raw & 0x0F, 0xFF]]
             }
 
             // CAM_VersionInq: 00 02
-            [0x00, 0x02] => vec![vec![0x90, 0x50, 0x00, 0x20, 0x05, 0x00, 0x00, 0x00, 0x02, 0xFF]],
+            [0x00, 0x02] => vec![vec![h, 0x50, 0x00, 0x20, 0x05, 0x00, 0x00, 0x00, 0x02, 0xFF]],
 
-            _ => Self::err_syntax(),
+            _ => Self::err_syntax(addr),
         }
     }
 }
@@ -471,7 +709,6 @@ async fn handle_tcp_client(mut stream: TcpStream, bridge: ViscaBridge) -> Result
         buf.extend_from_slice(&tmp[..n]);
 
         while !buf.is_empty() {
-            // Detect 8-byte Sony VISCA-over-IP header (starts with 0x01 or 0x02).
             if matches!(buf[0], 0x01 | 0x02) {
                 if buf.len() < 8 {
                     break;
@@ -502,7 +739,6 @@ async fn handle_tcp_client(mut stream: TcpStream, bridge: ViscaBridge) -> Result
                 continue;
             }
 
-            // Raw VISCA frame terminated by 0xFF.
             if let Some(pos) = buf.iter().position(|&b| b == 0xFF) {
                 let msg: Vec<u8> = buf.drain(..=pos).collect();
                 let (replies, is_drive) = bridge.handle_visca(&msg).await;
@@ -521,7 +757,7 @@ async fn handle_tcp_client(mut stream: TcpStream, bridge: ViscaBridge) -> Result
     }
 
     if driving {
-        let _ = bridge.camera().stop_all().await;
+        bridge.pool().stop_all().await;
     }
     Ok(())
 }
@@ -550,8 +786,8 @@ pub async fn serve_udp(addr: SocketAddr, bridge: ViscaBridge) -> Result<()> {
 mod tests {
     use super::*;
     use crate::doric::{
-        SALUTATION, SOFTWARE_UPDATE_OBSERVER_HASH, SOFTWARE_UPDATER_HASH, dec_svar, dec_uvar, enc_bytes, enc_svar, enc_uvar,
-        encode_invocation, method, obs,
+        NamedCamera, SALUTATION, SOFTWARE_UPDATE_OBSERVER_HASH, SOFTWARE_UPDATER_HASH, dec_svar, dec_uvar, enc_bytes, enc_svar,
+        enc_uvar, encode_invocation, method, obs,
     };
 
     async fn spawn_mock_doric() -> (DoricClient, tokio::task::JoinHandle<()>) {
@@ -617,6 +853,9 @@ mod tests {
                             }
                             let _ = s.write_all(&encode_invocation(1, 1, obs::ON_POSITION, &pp)).await;
                         }
+                        method::CONFIGURE => {
+                            let _ = s.write_all(&encode_invocation(1, 1, obs::ON_CONFIG_COMPLETE, &[])).await;
+                        }
                         method::SET_PTZF => {
                             let mut o = 0;
                             let (pv, u) = dec_svar(&p[o..]).unwrap().unwrap();
@@ -646,42 +885,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn visca_abs_zoom_presets_and_inquiries() {
-        let (cam, _h) = spawn_mock_doric().await;
-        let bridge = ViscaBridge::new(cam.clone(), ViscaRanges::default(), None);
+    async fn multi_camera_visca_addressing_and_imaging() {
+        let (cam1, _h1) = spawn_mock_doric().await;
+        let (cam2, _h2) = spawn_mock_doric().await;
+        let pool = CameraPool::from_cameras(vec![
+            NamedCamera { id: 1, name: "left".into(), client: cam1.clone() },
+            NamedCamera { id: 2, name: "right".into(), client: cam2.clone() },
+        ])
+        .unwrap();
+        let presets = Arc::new(Mutex::new(PresetStore::load(None)));
+        let bridge = ViscaBridge::new(pool, ViscaRanges::default(), presets);
 
-        // Absolute pan=+1224 (half right), tilt=-600 (half down)
-        let mut cmd = vec![0x81, 0x01, 0x06, 0x02, 0x10, 0x10];
-        cmd.extend_from_slice(&nibbles(1224u16));
-        cmd.extend_from_slice(&nibbles((-600i16) as u16));
-        cmd.push(0xFF);
-        let (r, _) = bridge.handle_visca(&cmd).await;
-        assert_eq!(r, vec![vec![0x90, 0x41, 0xFF], vec![0x90, 0x51, 0xFF]]);
+        // Move cam1 (0x81) to pan=+1224, cam2 (0x82) to pan=-1224.
+        let mut c1 = vec![0x81, 0x01, 0x06, 0x02, 0x10, 0x10];
+        c1.extend_from_slice(&nibbles(1224u16));
+        c1.extend_from_slice(&nibbles(0u16));
+        c1.push(0xFF);
+        let (r1, _) = bridge.handle_visca(&c1).await;
+        assert_eq!(r1, vec![vec![0x90, 0x41, 0xFF], vec![0x90, 0x51, 0xFF]]);
 
-        // Zoom direct = 0x2000 (50%)
-        let mut zcmd = vec![0x81, 0x01, 0x04, 0x47];
-        zcmd.extend_from_slice(&nibbles(0x2000));
-        zcmd.push(0xFF);
-        bridge.handle_visca(&zcmd).await;
+        let mut c2 = vec![0x82, 0x01, 0x06, 0x02, 0x10, 0x10];
+        c2.extend_from_slice(&nibbles((-1224i16) as u16));
+        c2.extend_from_slice(&nibbles(0u16));
+        c2.push(0xFF);
+        let (r2, _) = bridge.handle_visca(&c2).await;
+        assert_eq!(r2, vec![vec![0xA0, 0x41, 0xFF], vec![0xA0, 0x51, 0xFF]]);
 
-        // Inquiry PT -> should read back ~1224, ~-600
-        let (inq, _) = bridge.handle_visca(&[0x81, 0x09, 0x06, 0x12, 0xFF]).await;
-        let p = from_nibbles(&inq[0][2..6]).unwrap() as i16;
-        let t = from_nibbles(&inq[0][6..10]).unwrap() as i16;
-        assert!((p - 1224).abs() <= 2, "pan={p}");
-        assert!((t + 600).abs() <= 2, "tilt={t}");
+        // Inquire cam1 and cam2 independently.
+        let (q1, _) = bridge.handle_visca(&[0x81, 0x09, 0x06, 0x12, 0xFF]).await;
+        let (q2, _) = bridge.handle_visca(&[0x82, 0x09, 0x06, 0x12, 0xFF]).await;
+        assert_eq!(q1[0][0], 0x90);
+        assert_eq!(q2[0][0], 0xA0);
+        assert!((from_nibbles(&q1[0][2..6]).unwrap() as i16 - 1224).abs() <= 2);
+        assert!((from_nibbles(&q2[0][2..6]).unwrap() as i16 + 1224).abs() <= 2);
 
-        // Save preset 3, go home, recall preset 3
-        bridge.handle_visca(&[0x81, 0x01, 0x04, 0x3F, 0x01, 0x03, 0xFF]).await;
-        bridge.handle_visca(&[0x81, 0x01, 0x06, 0x04, 0xFF]).await;
-        let (inq_home, _) = bridge.handle_visca(&[0x81, 0x09, 0x06, 0x12, 0xFF]).await;
-        assert_eq!(from_nibbles(&inq_home[0][2..6]).unwrap() as i16, 0);
+        // Imaging commands on cam2: flip ON (04 66 02), backlight ON (04 33 02), ICR OFF (04 01 03).
+        bridge.handle_visca(&[0x82, 0x01, 0x04, 0x66, 0x02, 0xFF]).await;
+        bridge.handle_visca(&[0x82, 0x01, 0x04, 0x33, 0x02, 0xFF]).await;
+        bridge.handle_visca(&[0x82, 0x01, 0x04, 0x01, 0x03, 0xFF]).await;
+        let cfg2 = cam2.state().await.config;
+        assert_eq!(cfg2.flip_mode, 0);
+        assert!(cfg2.backlight_on);
+        assert!(!cfg2.ir_mode_on);
+        // Inquiry flip on cam2 -> A0 50 02 FF
+        let (qf, _) = bridge.handle_visca(&[0x82, 0x09, 0x04, 0x66, 0xFF]).await;
+        assert_eq!(qf, vec![vec![0xA0, 0x50, 0x02, 0xFF]]);
 
-        bridge.handle_visca(&[0x81, 0x01, 0x04, 0x3F, 0x02, 0x03, 0xFF]).await;
-        let (inq_rec, _) = bridge.handle_visca(&[0x81, 0x09, 0x06, 0x12, 0xFF]).await;
-        let p2 = from_nibbles(&inq_rec[0][2..6]).unwrap() as i16;
-        assert!((p2 - 1224).abs() <= 2, "recalled pan={p2}");
+        // Broadcast home (0x88) recenters both cameras.
+        bridge.handle_visca(&[0x88, 0x01, 0x06, 0x04, 0xFF]).await;
+        let (q1h, _) = bridge.handle_visca(&[0x81, 0x09, 0x06, 0x12, 0xFF]).await;
+        let (q2h, _) = bridge.handle_visca(&[0x82, 0x09, 0x06, 0x12, 0xFF]).await;
+        assert_eq!(from_nibbles(&q1h[0][2..6]).unwrap() as i16, 0);
+        assert_eq!(from_nibbles(&q2h[0][2..6]).unwrap() as i16, 0);
 
-        cam.close().await;
+        cam1.close().await;
+        cam2.close().await;
     }
 }

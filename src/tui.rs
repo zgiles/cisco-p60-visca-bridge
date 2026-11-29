@@ -1,11 +1,15 @@
-//! Interactive terminal TUI for driving a Cisco Precision 60 camera directly.
+//! Interactive multi-camera terminal TUI for Cisco Precision 60 cameras.
 //!
 //! Supports two movement modes (toggle with `Tab`):
-//! * **STEP** (default): exact `set_ptzf` micro-stepping down to ~4–5 motor units
+//! * **STEP** (default): exact `set_ptzf` micro-stepping down to ~4-5 motor units
 //!   (speed 1..15, automatically scaled finer as you zoom in; `Shift+Arrow` or
 //!   `Shift+WASD` always performs a single ultra-fine micro-step).
 //! * **RAMP**: native continuous hardware motor ramps (`ramp_*`) for smooth long
 //!   sweeps across the room.
+//!
+//! Also includes multi-camera switching (`n`/`N` or `F1`-`F7`), ISP toggles
+//! (flip/mirror, backlight, IR), face detection, and an optional live 28x15
+//! motion radar panel (`g`).
 
 use std::io::{Stdout, Write, stdout};
 use std::path::PathBuf;
@@ -20,7 +24,7 @@ use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
-use crate::doric::{CallLed, CameraCaps, DoricClient, NativePosition};
+use crate::doric::{CallLed, CameraCaps, CameraPool, DoricClient, NativePosition};
 use crate::visca::PresetStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,10 +63,7 @@ impl Drop for TerminalGuard {
 
 /// Compute `(pan, tilt, zoom, focus)` step sizes in native motor units for a given
 /// speed (`1..=15`) and current zoom fraction (`0.0..=1.0`).
-///
-/// Speed 1 hits the camera's physical micro-step floor (~4–5 native units).
 pub fn step_sizes(speed: i64, zoom_unit: f64) -> (i64, i64, i64, i64) {
-    // Quadratic curve across 1..=15 for crisp fine control at low speeds and fast moves at high speeds.
     const PAN_TABLE: [i64; 15] = [5, 12, 25, 45, 70, 100, 135, 175, 220, 270, 320, 375, 430, 490, 560];
     const TILT_TABLE: [i64; 15] = [4, 8, 15, 25, 38, 52, 68, 85, 105, 125, 145, 165, 185, 205, 230];
     const ZOOM_TABLE: [i64; 15] = [40, 100, 200, 320, 460, 620, 800, 1000, 1200, 1400, 1600, 1800, 2000, 2200, 2500];
@@ -75,20 +76,23 @@ pub fn step_sizes(speed: i64, zoom_unit: f64) -> (i64, i64, i64, i64) {
     (pan, tilt, ZOOM_TABLE[idx], FOCUS_TABLE[idx])
 }
 
-/// Run the interactive PTZ TUI against a connected `DoricClient`.
-pub async fn run(camera: DoricClient, presets_file: Option<PathBuf>) -> Result<()> {
+/// Run the interactive PTZ TUI against one or more connected cameras.
+pub async fn run(pool: CameraPool, presets_file: Option<PathBuf>) -> Result<()> {
     let _guard = TerminalGuard::enter()?;
     let mut out = stdout();
     let mut presets = PresetStore::load(presets_file);
 
+    let mut active_idx: usize = 0;
     let mut mode = DriveMode::Step;
     let mut speed: i64 = 3;
     let mut led_idx: usize = 0;
     let leds = [CallLed::Off, CallLed::On, CallLed::Blink];
+    let mut flip_cycle: usize = 0;
+    let mut show_radar = false;
     let mut save_armed = false;
-    let mut last_action = String::from("Connected — arrows/WASD move, Shift+arrows micro-step, Tab switches STEP/RAMP");
+    let mut last_action = String::from("Connected — arrows/WASD move, Shift+arrows micro-step, Tab STEP/RAMP");
 
-    let mut target = camera.state().await.position.unwrap_or_default();
+    let mut target = pool.list()[0].client.state().await.position.unwrap_or_default();
     let mut last_step_at = Instant::now() - Duration::from_secs(5);
 
     let mut pt_active: Option<(i8, i8, Instant)> = None;
@@ -100,6 +104,10 @@ pub async fn run(camera: DoricClient, presets_file: Option<PathBuf>) -> Result<(
     let step_resync_idle = Duration::from_millis(700);
 
     loop {
+        let cam_entry = &pool.list()[active_idx];
+        let camera = &cam_entry.client;
+        let cam_name = &cam_entry.name;
+
         let ramping = pt_active.is_some() || zoom_active.is_some() || focus_active.is_some();
         let poll_interval = if ramping || last_step_at.elapsed() < step_resync_idle {
             Duration::from_millis(120)
@@ -115,7 +123,6 @@ pub async fn run(camera: DoricClient, presets_file: Option<PathBuf>) -> Result<(
             last_poll = Instant::now();
         }
 
-        // Auto-stop continuous ramps when key repeats stop arriving.
         if let Some((_, _, t)) = pt_active
             && t.elapsed() >= ramp_idle_stop
         {
@@ -139,13 +146,16 @@ pub async fn run(camera: DoricClient, presets_file: Option<PathBuf>) -> Result<(
         let zoom_u = st.norm_position().map(|v| v.2).unwrap_or(0.0);
         render(
             &mut out,
+            &pool,
+            active_idx,
             &st,
             mode,
             speed,
             step_sizes(speed, zoom_u),
             leds[led_idx],
+            show_radar,
             save_armed,
-            &presets.list(),
+            &presets.list(cam_name),
             &last_action,
         )?;
 
@@ -162,8 +172,8 @@ pub async fn run(camera: DoricClient, presets_file: Option<PathBuf>) -> Result<(
                     && (1..=9).contains(&d)
                 {
                     if let Ok(pos) = camera.refresh_position().await {
-                        presets.save_preset(d as u8, pos);
-                        last_action = format!("Saved preset {d} (pan={}, tilt={}, zoom={})", pos.pan, pos.tilt, pos.zoom);
+                        presets.save_preset(cam_name, d as u8, pos);
+                        last_action = format!("[{cam_name}] Saved preset {d} (pan={}, tilt={}, zoom={})", pos.pan, pos.tilt, pos.zoom);
                     }
                     continue;
                 }
@@ -175,6 +185,38 @@ pub async fn run(camera: DoricClient, presets_file: Option<PathBuf>) -> Result<(
             let caps = st.caps.clone();
 
             match k.code {
+                // Multi-camera selection
+                KeyCode::Char('n') if pool.list().len() > 1 => {
+                    let _ = camera.stop_all().await;
+                    pt_active = None;
+                    zoom_active = None;
+                    focus_active = None;
+                    active_idx = (active_idx + 1) % pool.list().len();
+                    let next = &pool.list()[active_idx];
+                    target = next.client.refresh_position().await.unwrap_or_default();
+                    last_action = format!("Switched to camera {}: {}", next.id, next.name);
+                }
+                KeyCode::Char('N') if pool.list().len() > 1 => {
+                    let _ = camera.stop_all().await;
+                    pt_active = None;
+                    zoom_active = None;
+                    focus_active = None;
+                    active_idx = (active_idx + pool.list().len() - 1) % pool.list().len();
+                    let next = &pool.list()[active_idx];
+                    target = next.client.refresh_position().await.unwrap_or_default();
+                    last_action = format!("Switched to camera {}: {}", next.id, next.name);
+                }
+                KeyCode::F(n) if (1..=7).contains(&n) && (n as usize) <= pool.list().len() => {
+                    let _ = camera.stop_all().await;
+                    pt_active = None;
+                    zoom_active = None;
+                    focus_active = None;
+                    active_idx = (n - 1) as usize;
+                    let next = &pool.list()[active_idx];
+                    target = next.client.refresh_position().await.unwrap_or_default();
+                    last_action = format!("Switched to camera {}: {}", next.id, next.name);
+                }
+
                 // Toggle STEP vs RAMP mode
                 KeyCode::Tab => {
                     let _ = camera.stop_all().await;
@@ -191,54 +233,54 @@ pub async fn run(camera: DoricClient, presets_file: Option<PathBuf>) -> Result<(
                     last_action = format!("Switched to {} mode", mode.label());
                 }
 
-                // Pan / Tilt: Arrows, WASD (Shift+WASD = uppercase), diagonals Q/E/Z/C
+                // Pan / Tilt
                 KeyCode::Left | KeyCode::Char('a') | KeyCode::Char('A') => {
                     let fine = shift || matches!(k.code, KeyCode::Char('A'));
-                    steer_pt(&camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, -1, 0, &mut last_action).await;
+                    steer_pt(camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, -1, 0, &mut last_action).await;
                 }
                 KeyCode::Right | KeyCode::Char('d') | KeyCode::Char('D') => {
                     let fine = shift || matches!(k.code, KeyCode::Char('D'));
-                    steer_pt(&camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, 1, 0, &mut last_action).await;
+                    steer_pt(camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, 1, 0, &mut last_action).await;
                 }
                 KeyCode::Up | KeyCode::Char('w') | KeyCode::Char('W') => {
                     let fine = shift || matches!(k.code, KeyCode::Char('W'));
-                    steer_pt(&camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, 0, 1, &mut last_action).await;
+                    steer_pt(camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, 0, 1, &mut last_action).await;
                 }
                 KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('S') => {
                     let fine = shift || matches!(k.code, KeyCode::Char('S'));
-                    steer_pt(&camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, 0, -1, &mut last_action).await;
+                    steer_pt(camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, 0, -1, &mut last_action).await;
                 }
                 KeyCode::Char('q') | KeyCode::Char('Q') => {
                     let fine = shift || matches!(k.code, KeyCode::Char('Q'));
-                    steer_pt(&camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, -1, 1, &mut last_action).await;
+                    steer_pt(camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, -1, 1, &mut last_action).await;
                 }
                 KeyCode::Char('e') | KeyCode::Char('E') => {
                     let fine = shift || matches!(k.code, KeyCode::Char('E'));
-                    steer_pt(&camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, 1, 1, &mut last_action).await;
+                    steer_pt(camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, 1, 1, &mut last_action).await;
                 }
                 KeyCode::Char('z') | KeyCode::Char('Z') => {
                     let fine = shift || matches!(k.code, KeyCode::Char('Z'));
-                    steer_pt(&camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, -1, -1, &mut last_action).await;
+                    steer_pt(camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, -1, -1, &mut last_action).await;
                 }
                 KeyCode::Char('c') | KeyCode::Char('C') => {
                     let fine = shift || matches!(k.code, KeyCode::Char('C'));
-                    steer_pt(&camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, 1, -1, &mut last_action).await;
+                    steer_pt(camera, mode, fine, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut pt_active, 1, -1, &mut last_action).await;
                 }
 
                 // Zoom
                 KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::PageUp => {
-                    steer_zoom(&camera, mode, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut zoom_active, 1, &mut last_action).await;
+                    steer_zoom(camera, mode, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut zoom_active, 1, &mut last_action).await;
                 }
                 KeyCode::Char('-') | KeyCode::Char('_') | KeyCode::PageDown => {
-                    steer_zoom(&camera, mode, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut zoom_active, -1, &mut last_action).await;
+                    steer_zoom(camera, mode, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut zoom_active, -1, &mut last_action).await;
                 }
 
                 // Focus
                 KeyCode::Char(',') => {
-                    steer_focus(&camera, mode, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut focus_active, -1, &mut last_action).await;
+                    steer_focus(camera, mode, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut focus_active, -1, &mut last_action).await;
                 }
                 KeyCode::Char('.') => {
-                    steer_focus(&camera, mode, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut focus_active, 1, &mut last_action).await;
+                    steer_focus(camera, mode, speed, zoom_u, &caps, &mut target, &mut last_step_at, &mut focus_active, 1, &mut last_action).await;
                 }
                 KeyCode::Char('f') => {
                     let _ = camera.focus_auto().await;
@@ -279,31 +321,65 @@ pub async fn run(camera: DoricClient, presets_file: Option<PathBuf>) -> Result<(
                     last_action = "Home (pan=0, tilt=0, wide)".into();
                 }
 
-                // Presets: 'm' arms save; '1'..'9' recalls; shifted symbols '!@#$%^&*(' save directly
+                // Presets
                 KeyCode::Char('m') => {
                     save_armed = true;
-                    last_action = "Press 1-9 to SAVE current position as preset (any other key cancels)".into();
+                    last_action = format!("[{cam_name}] Press 1-9 to SAVE preset (any other key cancels)");
                 }
                 KeyCode::Char(c @ '1'..='9') => {
                     let n = (c as u8) - b'0';
-                    if let Some(pos) = presets.get(n) {
+                    if let Some(pos) = presets.get(cam_name, n) {
                         let _ = camera.set_ptzf(Some(pos.pan), Some(pos.tilt), Some(pos.zoom), None).await;
                         target = pos;
                         last_step_at = Instant::now();
-                        last_action = format!("Recalled preset {n}");
+                        last_action = format!("[{cam_name}] Recalled preset {n}");
                     } else {
-                        last_action = format!("Preset {n} is empty (press m then {n} to save)");
+                        last_action = format!("[{cam_name}] Preset {n} is empty (press m then {n} to save)");
                     }
                 }
                 KeyCode::Char(c) if "!@#$%^&*(".contains(c) => {
                     let n = ("!@#$%^&*(".find(c).unwrap() + 1) as u8;
                     if let Ok(pos) = camera.refresh_position().await {
-                        presets.save_preset(n, pos);
-                        last_action = format!("Saved preset {n}");
+                        presets.save_preset(cam_name, n, pos);
+                        last_action = format!("[{cam_name}] Saved preset {n}");
                     }
                 }
 
-                // Extras: OSD clear, LED cycle, power toggle
+                // ISP / Output / Telemetry controls
+                KeyCode::Char('v') => {
+                    flip_cycle = (flip_cycle + 1) % 4;
+                    let (flip, mirror, label) = match flip_cycle {
+                        0 => (1, 1, "normal"),
+                        1 => (0, 1, "flip ON"),
+                        2 => (1, 0, "mirror ON"),
+                        _ => (0, 0, "flip + mirror ON"),
+                    };
+                    let _ = camera
+                        .update_config(|c| {
+                            c.flip_mode = flip;
+                            c.mirror_mode = mirror;
+                        })
+                        .await;
+                    last_action = format!("Orientation -> {label}");
+                }
+                KeyCode::Char('b') => {
+                    let next_bl = !st.config.backlight_on;
+                    let _ = camera.update_config(|c| c.backlight_on = next_bl).await;
+                    last_action = format!("Backlight -> {}", if next_bl { "ON" } else { "OFF" });
+                }
+                KeyCode::Char('i') => {
+                    let next_ir = !st.config.ir_mode_on;
+                    let _ = camera.update_config(|c| c.ir_mode_on = next_ir).await;
+                    last_action = format!("IR mode -> {}", if next_ir { "ON" } else { "OFF" });
+                }
+                KeyCode::Char('t') => {
+                    let _ = camera.start_face_detection().await;
+                    last_action = "Enabled on-camera face detection".into();
+                }
+                KeyCode::Char('g') => {
+                    show_radar = !show_radar;
+                    last_action = format!("Motion radar -> {}", if show_radar { "ON" } else { "OFF" });
+                }
                 KeyCode::Char('o') => {
                     let _ = camera.osd_clear().await;
                     last_action = "Cleared camera OSD".into();
@@ -314,7 +390,7 @@ pub async fn run(camera: DoricClient, presets_file: Option<PathBuf>) -> Result<(
                     last_action = format!("Call LED -> {:?}", leds[led_idx]);
                 }
                 KeyCode::Char('p') => {
-                    let powered = camera.state().await.status.map(|s| s.powered).unwrap_or(true);
+                    let powered = st.status.map(|s| s.powered).unwrap_or(true);
                     let _ = camera.power(!powered).await;
                     let _ = camera.refresh_status().await;
                     last_action = format!("Power -> {}", if !powered { "ON" } else { "STANDBY" });
@@ -325,7 +401,7 @@ pub async fn run(camera: DoricClient, presets_file: Option<PathBuf>) -> Result<(
         }
     }
 
-    let _ = camera.stop_all().await;
+    pool.stop_all().await;
     Ok(())
 }
 
@@ -352,7 +428,6 @@ async fn steer_pt(
     if mode == DriveMode::Step || micro {
         let eff_speed = if micro { 1 } else { speed };
         let (ps, ts, _, _) = step_sizes(eff_speed, zoom_u);
-        // Native P60 pan is +left / -right, so +pd (right) subtracts from native pan.
         let new_pan = caps.pan.clamp(target.pan - i64::from(pd) * ps);
         let new_tilt = caps.tilt.clamp(target.tilt + i64::from(td) * ts);
         target.pan = new_pan;
@@ -368,7 +443,6 @@ async fn steer_pt(
             ts
         );
     } else {
-        // Tilt range is ~5.5x smaller than pan, so scale tilt ramp speed down for controllability.
         let tilt_speed = ((speed + 1) / 2).max(1);
         let need_send = match *active {
             Some((p, t, _)) => p != pd || t != td,
@@ -480,11 +554,14 @@ fn bar_unit(unit: f64, width: usize) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render(
     out: &mut Stdout,
+    pool: &CameraPool,
+    active_idx: usize,
     st: &crate::doric::CameraState,
     mode: DriveMode,
     speed: i64,
     steps: (i64, i64, i64, i64),
     led: CallLed,
+    show_radar: bool,
     save_armed: bool,
     presets: &[u8],
     last_action: &str,
@@ -498,6 +575,21 @@ fn render(
     queue!(out, SetAttribute(Attribute::Bold), SetForegroundColor(Color::Cyan))?;
     writeln!(out, "  Cisco Precision 60 PTZ Controller (DORIC)\r")?;
     queue!(out, ResetColor)?;
+
+    if pool.list().len() > 1 {
+        write!(out, "  Cameras: ")?;
+        for (i, c) in pool.list().iter().enumerate() {
+            if i == active_idx {
+                queue!(out, SetAttribute(Attribute::Bold), SetForegroundColor(Color::Green))?;
+                write!(out, "[{}:{}] ", c.id, c.name)?;
+                queue!(out, ResetColor)?;
+            } else {
+                write!(out, "{}:{} ", c.id, c.name)?;
+            }
+        }
+        writeln!(out, "(n/N or F1-F7)\r")?;
+    }
+
     writeln!(
         out,
         "  Target: {}  |  Model: {}  |  Link: {}  |  Power: {}\r",
@@ -518,7 +610,17 @@ fn render(
         String::new()
     };
     writeln!(out, "  Mode: {}  |  Speed: {:2}/15{}\r", mode.label(), speed, step_info)?;
-    writeln!(out, "  Call LED: {:?}  |  Saved presets: {:?}\r", led, presets)?;
+    let motion_cells = st.motion.as_ref().map(|m| m.active_cells).unwrap_or(0);
+    writeln!(
+        out,
+        "  LED: {:?} | BL: {} | IR: {} | Faces: {} | Motion: {} cells | Presets: {:?}\r",
+        led,
+        if st.config.backlight_on { "ON" } else { "off" },
+        if st.config.ir_mode_on { "ON" } else { "off" },
+        st.faces.len(),
+        motion_cells,
+        presets
+    )?;
     writeln!(out, "\r")?;
     queue!(out, SetForegroundColor(Color::Yellow))?;
     writeln!(out, "  Controls:\r")?;
@@ -529,8 +631,20 @@ fn render(
     writeln!(out, "    [ / ]           Speed 1..15         h / 0              Home (center + wide)\r")?;
     writeln!(out, "    f               Autofocus           , / .              Focus Near / Far\r")?;
     writeln!(out, "    1..9            Recall preset       m then 1..9        Save preset (or Shift+1..9)\r")?;
-    writeln!(out, "    o               Clear OSD           l / p              Cycle LED / Toggle Power\r")?;
-    writeln!(out, "    x / Esc / ^C    Quit cleanly\r")?;
+    writeln!(out, "    v / b / i       Flip+Mirror/BL/IR   t / g              Face detect / Motion radar\r")?;
+    writeln!(out, "    o / l / p       OSD clear/LED/Power x / Esc / ^C       Quit cleanly\r")?;
+    if show_radar {
+        writeln!(out, "\r")?;
+        if let Some(m) = &st.motion {
+            writeln!(out, "  Motion Radar ({}x{}, {} active, {} faces):\r", m.cols, m.rows, m.active_cells, st.faces.len())?;
+            for row in m.cells.chunks(m.cols.max(1)) {
+                let line: String = row.iter().map(|&b| if b { '#' } else { '.' }).collect();
+                writeln!(out, "    |{line}|\r")?;
+            }
+        } else {
+            writeln!(out, "  Motion Radar: waiting for motion report...\r")?;
+        }
+    }
     writeln!(out, "\r")?;
     if save_armed {
         queue!(out, SetForegroundColor(Color::Green), SetAttribute(Attribute::Bold))?;
@@ -556,7 +670,6 @@ mod tests {
         assert!(t1 < t3 && t3 < t15);
         assert!(z1 < z3 && z3 < z15);
         assert_eq!((p1, t1), (5, 4));
-        // Zoomed in scales pan/tilt steps down smoothly while respecting floor.
         let (p3_tele, t3_tele, _, _) = step_sizes(3, 1.0);
         assert!(p3_tele < p3 && p3_tele >= 4);
         assert!(t3_tele < t3 && t3_tele >= 3);
