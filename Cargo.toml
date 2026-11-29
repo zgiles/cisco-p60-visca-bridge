@@ -1,0 +1,26 @@
+[package]
+name = "cisco-p60-visca-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "VISCA-TCP / VISCA-over-IP bridge, CLI, and interactive TUI for Cisco TelePresence Precision 60 cameras over native DORIC (no codec or reflashing required)"
+license = "MIT"
+keywords = ["cisco", "precision-60", "ptz", "visca", "doric"]
+categories = ["command-line-utilities", "hardware-support", "network-programming"]
+
+[[bin]]
+name = "cisco-p60-bridge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
